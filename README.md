@@ -53,6 +53,7 @@ Checked on one Roku TV in December 2026:
 | HBO Max | Works. Show audio around 258 kbps, ads around 128 kbps. |
 | Hulu | Detected in recordings: show at 258.3 kbps, ads at 256.1 kbps. That gap is under 1%, which is why the tolerance is so tight. Not yet run live. |
 | Netflix | Does not work. Netflix reports only play state and clock position, and both look the same during ads. |
+| Prime Video | Untested (the account used has no ads). It reports no audio bitrate, so it is unlikely to work. |
 
 Other apps need a `--dry-run` through an ad break to see whether their ads show up as a different audio bitrate at all.
 
