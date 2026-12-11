@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mute a Roku TV during HBO Max ad breaks, using Roku's local network API (ECP).
+"""Mute a Roku TV during ad breaks (HBO Max, Hulu), using Roku's local network API (ECP).
 
   python3 roku_ad_mute.py                    # auto-mute
   python3 roku_ad_mute.py --dry-run          # watch and report, never touches mute
@@ -8,12 +8,13 @@
 Standard library only. Run it on a computer on the same Wi-Fi as the TV.
 Ctrl-C quits (and unmutes first if the script was the one that muted).
 
-How it spots an ad: HBO Max stitches ads into the episode, so the clock and
+How it spots an ad: these apps stitch ads into the episode, so the clock and
 duration never change. But the TV reports the bitrate of the audio it is
-fetching, and the show keeps one audio bitrate for the whole episode while
-ads arrive with different ones. The script learns the show's audio bitrate
-(the one seen most), then mutes whenever the current audio is more than
-10% away from it.
+fetching, and the show keeps (nearly) one audio bitrate for the whole episode
+while each ad arrives with its own. The script learns the show's audio
+bitrate (the exact value with the longest unbroken run, at least 90 seconds),
+then mutes whenever the current audio is more than 0.3% away from it. Apps that report no audio details (Netflix) are
+never muted.
 """
 import argparse
 import os
@@ -80,16 +81,20 @@ def press(ip, key):
 class Detector:
     """Turns a stream of player samples into 'mute' / 'unmute' decisions."""
 
-    def __init__(self, app="max", learn=90, max_ad=300):
+    def __init__(self, app="", learn=90, max_ad=300, tol=0.003):
         self.app = app.lower()
-        self.learn = learn      # seconds of one audio bitrate before trusting it as "the show"
+        self.tol = tol          # how far (as a fraction) audio may drift and still be the show
+        self.cur_app = None
+        self.learn = learn      # seconds one audio bitrate must run unbroken to count as the show
         self.max_ad = max_ad    # an "ad break" longer than this is really a new show
         self.muted = False      # True while we want the TV muted
         self._reset()
 
     def _reset(self):
-        self.counts = []        # [audio bitrate, seconds seen while playing] per group
         self.audio = None       # most recent audio-segment bitrate
+        self.run = 0            # seconds the current exact audio bitrate has played unbroken
+        self.show = None        # audio bitrate believed to be the show's
+        self.show_run = 0       # the longest unbroken run seen, which is what earned it that
         self.ad_run = 0         # consecutive seconds spent in "AD"
 
     def _set(self, want):
@@ -98,50 +103,56 @@ class Detector:
         self.muted = want
         return "mute" if want else "unmute"
 
+    def _near(self, a, b):
+        try:
+            a, b = int(a), int(b)
+        except ValueError:
+            return a == b
+        return abs(a - b) <= self.tol * max(a, b)
+
     def step(self, s):
         """Returns (label, action); action is 'mute', 'unmute' or None."""
         if self.app not in s["app"].lower():
             self._reset()
             return "other app", self._set(False)
+        if s["app"] != self.cur_app:            # switched apps: what we learned no longer applies
+            self.cur_app = s["app"]
+            self._reset()
+            if self.muted:
+                return "new app", self._set(False)
 
         if s["state"] != "play":
             return s["state"], None
 
         if s["seg_type"] == "audio" and s["bitrate"]:
+            if s["bitrate"] != self.audio:
+                self.run = 0
             self.audio = s["bitrate"]
         if self.audio is None:
             return "learning", None
 
-        # Group near-identical bitrates: the show's audio drifts slightly between
-        # segments of an episode (258322 vs 258366), while ads sit far away (~128k).
-        cur = next((g for g in self.counts if self._near(g[0], self.audio)), None)
-        if cur is None:
-            cur = [self.audio, 0]
-            self.counts.append(cur)
-        cur[1] += 1
-        show, seen = max(self.counts, key=lambda g: g[1])
-        if seen < self.learn:
-            return f"learning ({seen}/{self.learn}s)", None
+        # The show holds one exact audio bitrate for minutes at a time; each ad holds
+        # its own for 15-60 seconds. So the show is whichever exact value has had the
+        # longest unbroken run. (Total time seen is a worse test: it is fooled by
+        # starting during ads or by fast-forwarding through the show.)
+        self.run += 1
+        if self.run > self.show_run:
+            self.show, self.show_run = self.audio, self.run
+        if self.show_run < self.learn:
+            return f"learning ({self.show_run}/{self.learn}s)", None
 
-        if not self._near(show, self.audio):
+        # Within a title the show's bitrate drifts by under 0.1% (HBO Max: 258322,
+        # 258366, 258504) while ads sit further off (HBO Max ~128k; Hulu ~256.1k
+        # against a 258.3k show), hence a tolerance rather than an exact match.
+        if not self._near(self.show, self.audio):
             self.ad_run += 1
             if self.ad_run > self.max_ad:
-                # Far too long for an ad break: this must be a new title whose audio
-                # differs from the last one. Adopt it as the show.
-                cur[1] = seen + 1
-                self.ad_run = 0
+                # Far too long for an ad break: a new title with different audio.
+                self.show, self.ad_run = self.audio, 0
                 return "show (re-learned)", self._set(False)
             return "AD", self._set(True)
         self.ad_run = 0
         return "show", self._set(False)
-
-    @staticmethod
-    def _near(a, b, tol=0.10):
-        try:
-            a, b = int(a), int(b)
-        except ValueError:
-            return a == b
-        return abs(a - b) <= tol * max(a, b)
 
 
 def fmt(ms):
@@ -152,9 +163,11 @@ def fmt(ms):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Mute a Roku TV during HBO Max ad breaks.")
+    ap = argparse.ArgumentParser(description="Mute a Roku TV during ad breaks (HBO Max, Hulu).")
     ap.add_argument("--ip", help="Roku IP address (auto-discovered if omitted)")
-    ap.add_argument("--app", default="max", help='only act in apps whose name contains this (default "max")')
+    ap.add_argument("--app", default="", help='only act in apps whose name contains this, e.g. "hulu" (default: any app)')
+    ap.add_argument("--tolerance", type=float, default=0.3,
+                    help="percent the audio bitrate may differ and still count as the show (default 0.3)")
     ap.add_argument("--dry-run", action="store_true", help="print what it sees/would do; never press mute")
     ap.add_argument("--learn", type=int, default=90, help="seconds of steady audio before trusting it as the show")
     ap.add_argument("--mute-delay", type=float, default=0, help="wait this many seconds before muting")
@@ -177,7 +190,7 @@ def main():
     out(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')}  Roku at {ip}  |  "
         f"{'DRY RUN - not touching mute' if a.dry_run else 'auto-mute ON'}  |  Ctrl-C to quit")
 
-    det = Detector(a.app, a.learn)
+    det = Detector(a.app, a.learn, tol=a.tolerance / 100)
     tv_muted = False        # True only while a mute WE sent is in effect
     pending = None          # (due_time, action)
     down = False
